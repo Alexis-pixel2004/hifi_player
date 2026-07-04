@@ -1,168 +1,32 @@
 // ============================================================
-// home_screen.dart v4.0 — AMOLED + cola de reproducción
+// home_screen.dart v7.0 — AMOLED + cola de reproducción
+// Ubicación: lib/presentation/screens/home/home_screen.dart
 // Cambios en esta versión:
 //  [H1] Modo AMOLED oscuro completo
-//  [H2] Diseño de lista inspirado en la imagen de referencia:
-//       número de track, carátula, título/artista, duración, menú
+//  [H2] Diseño de lista inspirado en la imagen de referencia
 //  [H3] Carpetas: icono grande + nombre + conteo de canciones
 //  [H4] Cola de reproducción gestionada como List<SongModel>
-//  [H5] Bridge singleton mantenido (DynamicLibrary una vez)
 //  [H6] Futures cacheados en initState, NO recreados en build
 //  [H7] Pausa real (pausar/reanudar) sin recargar el archivo
 //  [H8] Timer solo hace setState cuando el valor cambia
+//  [ARCH] HiFiBridge vive en core/native/hifi_bridge.dart
+//  [ARCH-2] Lógica de reproducción vive en PlaybackController.
+//  [ARCH-3] La cola (List<SongModel>, reordenar, eliminar, siguiente/
+//           anterior) se separó a QueueController independiente.
+//           HomeScreen instancia AMBOS controllers e inyecta la cola
+//           dentro del controller de reproducción — composición, no
+//           herencia. Este archivo SOLO construye UI y delega.
 // ============================================================
-import 'dart:ffi';
 import 'package:flutter/material.dart';
 import 'package:permission_handler/permission_handler.dart';
-import 'package:ffi/ffi.dart';
 import 'package:on_audio_query/on_audio_query.dart';
-import 'folder_songs_screen.dart';
-import 'dart:async';
-import 'player_screen.dart';
-import 'app_theme.dart';
+import '../folder/folder_songs_screen.dart';
+import '../player/player_screen.dart';
+import '../../../core/theme/app_theme.dart';
+import '../../../core/native/hifi_bridge.dart';
+import '../../controllers/playback_controller.dart';
+import '../../controllers/queue_controller.dart';
 
-// ════════════════════════════════════════════════════════════════
-// BRIDGE SINGLETON
-// ════════════════════════════════════════════════════════════════
-typedef _EncC = Int32 Function(Pointer<Utf8>);
-typedef _VoidC = Void Function();
-typedef _IntC = Int32 Function();
-typedef _SeekC = Void Function(Int32);
-
-class HiFiBridge {
-  HiFiBridge._();
-  static final HiFiBridge instance = HiFiBridge._();
-  late final DynamicLibrary _lib = DynamicLibrary.open('libhifi_engine.so');
-
-  late final int Function(Pointer<Utf8>) _enc = _lib
-      .lookupFunction<_EncC, int Function(Pointer<Utf8>)>(
-        'encender_motor_hifi',
-      );
-  late final void Function() _stop = _lib
-      .lookupFunction<_VoidC, void Function()>('apagar_motor_hifi');
-  late final void Function() _pause = _lib
-      .lookupFunction<_VoidC, void Function()>('pausar_motor_hifi');
-  late final void Function() _res = _lib
-      .lookupFunction<_VoidC, void Function()>('reanudar_motor_hifi');
-  late final int Function() _pos = _lib.lookupFunction<_IntC, int Function()>(
-    'obtener_posicion_ms',
-  );
-  late final int Function() _load = _lib.lookupFunction<_IntC, int Function()>(
-    'obtener_progreso_carga_ms',
-  );
-  late final void Function(int) _seek = _lib
-      .lookupFunction<_SeekC, void Function(int)>('saltar_a_posicion_ms');
-  late final int Function() _act = _lib.lookupFunction<_IntC, int Function()>(
-    'motor_esta_reproduciendo',
-  );
-
-  int reproducir(String r) {
-    try {
-      final p = r.toNativeUtf8();
-      final v = _enc(p);
-      malloc.free(p);
-      return v;
-    } catch (e) {
-      return -99;
-    }
-  }
-
-  void detener() {
-    try {
-      _stop();
-    } catch (_) {}
-  }
-
-  void pausar() {
-    try {
-      _pause();
-    } catch (_) {}
-  }
-
-  void reanudar() {
-    try {
-      _res();
-    } catch (_) {}
-  }
-
-  int posMs() {
-    try {
-      return _pos();
-    } catch (_) {
-      return 0;
-    }
-  }
-
-  int cargaMs() {
-    try {
-      return _load();
-    } catch (_) {
-      return 0;
-    }
-  }
-
-  void seekMs(int ms) {
-    try {
-      _seek(ms);
-    } catch (_) {}
-  }
-
-  bool activo() {
-    try {
-      return _act() == 1;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  // Obtiene el nombre del dispositivo de salida de audio de Android
-  // via la propiedad de Oboe que expusimos como nuevo puente FFI
-  String dispositivoSalida() {
-    try {
-      final fn = _lib
-          .lookupFunction<Pointer<Utf8> Function(), Pointer<Utf8> Function()>(
-            'obtener_dispositivo_salida',
-          );
-      final ptr = fn();
-      if (ptr == nullptr) return 'Desconocido';
-      final str = ptr.toDartString();
-      return str.isEmpty ? 'Salida por defecto' : str;
-    } catch (_) {
-      return 'DAC interno';
-    }
-  }
-
-  // Sample rate real del stream abierto
-  int sampleRateReal() {
-    try {
-      final fn = _lib.lookupFunction<Int32 Function(), int Function()>(
-        'obtener_sample_rate_stream',
-      );
-      return fn();
-    } catch (_) {
-      return 0;
-    }
-  }
-
-  // Bit depth (siempre Float32 = 32bit en nuestro engine)
-  String formatoReal() {
-    try {
-      final fn = _lib
-          .lookupFunction<Pointer<Utf8> Function(), Pointer<Utf8> Function()>(
-            'obtener_formato_stream',
-          );
-      final ptr = fn();
-      if (ptr == nullptr) return 'Float32';
-      return ptr.toDartString();
-    } catch (_) {
-      return 'Float32';
-    }
-  }
-}
-
-// ════════════════════════════════════════════════════════════════
-// HOME SCREEN
-// ════════════════════════════════════════════════════════════════
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
   @override
@@ -171,30 +35,22 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen>
     with SingleTickerProviderStateMixin {
-  final _bridge = HiFiBridge.instance;
   final _audioQuery = OnAudioQuery();
   late TabController _tabController;
+
+  // [ARCH-3] La cola vive independiente del control de audio.
+  final _queueController = QueueController();
+
+  // [ARCH-2] Toda la lógica de reproducción vive en este controller.
+  // Recibe _queueController por composición: cuando necesita saber
+  // "cuál sigue", se lo pregunta a la cola en vez de calcularlo él.
+  late final _playbackController = PlaybackController(queue: _queueController);
 
   bool _tienePermisos = false;
 
   // Futures cacheados [H6]
   late Future<List<SongModel>> _cancionesFuture;
   late Future<List<String>> _carpetasFuture;
-
-  // Cola de reproducción [H4]
-  List<SongModel> _cola = [];
-
-  // Estado de reproducción
-  int _idActual = 0;
-  String _tituloActual = '';
-  String _artistaActual = '';
-  int _duracionTotalMs = 1;
-  int _posicionActualMs = 0;
-  bool _reproduciendo = false;
-  bool _pausado = false;
-  String _estadoDAC = 'DAC en espera';
-
-  Timer? _timer;
 
   @override
   void initState() {
@@ -209,8 +65,11 @@ class _HomeScreenState extends State<HomeScreen>
           uriType: UriType.EXTERNAL,
         )
         .then((lista) {
-          _cola = lista.where((c) => c.isMusic == true).toList();
-          return _cola;
+          final soloMusica = lista.where((c) => c.isMusic == true).toList();
+          // [ARCH-3] Ahora se establece en el controller de cola, no en
+          // el de reproducción.
+          _queueController.establecerColaInicial(soloMusica);
+          return soloMusica;
         });
 
     _carpetasFuture = _audioQuery.queryAllPath();
@@ -219,7 +78,11 @@ class _HomeScreenState extends State<HomeScreen>
   @override
   void dispose() {
     _tabController.dispose();
-    _timer?.cancel();
+    _playbackController.dispose();
+    // [ARCH-3] La cola es una dependencia inyectada en PlaybackController,
+    // así que HomeScreen (quien la creó) es responsable de liberarla,
+    // no PlaybackController.dispose().
+    _queueController.dispose();
     super.dispose();
   }
 
@@ -229,101 +92,6 @@ class _HomeScreenState extends State<HomeScreen>
         (s[Permission.audio]?.isGranted ?? false)) {
       if (mounted) setState(() => _tienePermisos = true);
     }
-  }
-
-  // ── Motor ────────────────────────────────────────────────────
-  Future<void> _reproducirCancion(SongModel c) async {
-    if (c.data == null) return;
-    _timer?.cancel();
-    _bridge.detener();
-
-    setState(() {
-      _idActual = c.id;
-      _tituloActual = c.title;
-      _artistaActual = c.artist ?? 'Artista desconocido';
-      _duracionTotalMs = (c.duration ?? 1).clamp(1, 999999999);
-      _posicionActualMs = 0;
-      _reproduciendo = false;
-      _pausado = false;
-      _estadoDAC = 'Cargando FLAC…';
-    });
-
-    final res = _bridge.reproducir(c.data!);
-    if (res == 1) {
-      setState(() {
-        _reproduciendo = true;
-        _estadoDAC = 'BIT-PERFECT ACTIVO';
-      });
-      _iniciarTimer();
-    } else {
-      setState(() => _estadoDAC = 'Error motor ($res)');
-    }
-  }
-
-  // [H7] Pausa real
-  void _togglePlayPause() {
-    if (_reproduciendo) {
-      _bridge.pausar();
-      setState(() {
-        _reproduciendo = false;
-        _pausado = true;
-      });
-    } else if (_pausado) {
-      _bridge.reanudar();
-      setState(() {
-        _reproduciendo = true;
-        _pausado = false;
-      });
-    }
-  }
-
-  // [H8] Timer diferencial
-  void _iniciarTimer() {
-    _timer?.cancel();
-    _timer = Timer.periodic(const Duration(milliseconds: 100), (_) {
-      if (!mounted) return;
-      final nPos = _bridge.posMs();
-      final nAct = _bridge.activo();
-      if (nPos == _posicionActualMs && nAct == _reproduciendo) return;
-      setState(() {
-        _posicionActualMs = nPos;
-        _reproduciendo = nAct;
-        if (!nAct && !_pausado && nPos >= _duracionTotalMs - 300) {
-          _posicionActualMs = _duracionTotalMs;
-          _timer?.cancel();
-          _siguiente();
-        }
-      });
-    });
-  }
-
-  void _siguiente() {
-    if (_cola.isEmpty) return;
-    final idx = _cola.indexWhere((c) => c.id == _idActual);
-    _reproducirCancion(
-      idx == -1 || idx >= _cola.length - 1 ? _cola.first : _cola[idx + 1],
-    );
-  }
-
-  void _anterior() {
-    if (_cola.isEmpty) return;
-    final idx = _cola.indexWhere((c) => c.id == _idActual);
-    _reproducirCancion(idx <= 0 ? _cola.last : _cola[idx - 1]);
-  }
-
-  // Información del DAC para el chip del player
-  String _buildDacInfo() {
-    final sr = _bridge.sampleRateReal();
-    final fmt = _bridge.formatoReal();
-    final dev = _bridge.dispositivoSalida();
-    final srStr = sr > 0
-        ? '${(sr / 1000).toStringAsFixed(sr % 1000 == 0 ? 0 : 1)}kHz'
-        : '';
-    return [
-      if (srStr.isNotEmpty) srStr,
-      if (fmt.isNotEmpty) fmt,
-      if (dev.isNotEmpty) dev,
-    ].join(' · ');
   }
 
   // ── Build ────────────────────────────────────────────────────
@@ -432,11 +200,19 @@ class _HomeScreenState extends State<HomeScreen>
                     _buildListaCarpetas(),
                   ],
                 ),
-                if (_tituloActual.isNotEmpty)
-                  Align(
-                    alignment: Alignment.bottomCenter,
-                    child: SafeArea(bottom: true, child: _buildMiniPlayer(mq)),
-                  ),
+                ValueListenableBuilder<PlaybackState>(
+                  valueListenable: _playbackController.playback,
+                  builder: (_, st, __) {
+                    if (st.titulo.isEmpty) return const SizedBox.shrink();
+                    return Align(
+                      alignment: Alignment.bottomCenter,
+                      child: SafeArea(
+                        bottom: true,
+                        child: _buildMiniPlayer(mq, st),
+                      ),
+                    );
+                  },
+                ),
               ],
             ),
     );
@@ -511,11 +287,30 @@ class _HomeScreenState extends State<HomeScreen>
         final mq = MediaQuery.of(ctx);
         final sw = mq.size.width;
 
+        // [FLUID-1] Altura de fila fija y conocida de antemano. Al pasar
+        // itemExtent, Flutter se salta por completo el paso de "medir"
+        // cada item antes de pintarlo (layout pass), que es el costo más
+        // caro en listas largas. Esto es la optimización con más impacto
+        // real en fluidez de scroll para listas con cientos de canciones.
+        final double alturaFila =
+            sw * 0.025 * 2 + sw * 0.13 + 4; // padding vert. + art + margen
+
         return ListView.builder(
           padding: EdgeInsets.only(
             bottom: mq.size.height * 0.14,
             top: sw * 0.02,
           ),
+          // [FLUID-2] RepaintBoundary automático por item: evita que un
+          // repaint de una fila (p.ej. al resaltarse como "actual")
+          // dispare repaint de las filas vecinas.
+          addRepaintBoundaries: true,
+          addAutomaticKeepAlives:
+              false, // las filas no necesitan mantenerse vivas fuera de pantalla
+          itemExtent: alturaFila, // [FLUID-1]
+          // [FLUID-3] Precarga una pantalla extra arriba/abajo del viewport
+          // para que el scroll rápido no muestre huecos en blanco mientras
+          // QueryArtworkWidget decodifica la siguiente carátula.
+          cacheExtent: mq.size.height * 1.5,
           itemCount: canciones.length,
           itemBuilder: (_, i) => _buildSongTile(canciones[i], i, sw),
         );
@@ -524,121 +319,140 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Widget _buildSongTile(SongModel c, int idx, double sw) {
-    final esActual = _idActual == c.id;
     final artSize = sw * 0.13;
     final durMs = c.duration ?? 0;
     final durStr = durMs > 0
         ? '${durMs ~/ 60000}:${((durMs % 60000) ~/ 1000).toString().padLeft(2, '0')}'
         : '--:--';
 
-    return InkWell(
-      onTap: () => _reproducirCancion(c),
-      splashColor: kCyan.withOpacity(0.08),
-      highlightColor: Colors.transparent,
-      child: Container(
-        color: esActual ? kCyan.withOpacity(0.06) : Colors.transparent,
-        padding: EdgeInsets.symmetric(
-          horizontal: sw * 0.04,
-          vertical: sw * 0.025,
-        ),
-        child: Row(
-          children: [
-            // Número de pista / indicador
-            SizedBox(
-              width: sw * 0.07,
-              child: esActual
-                  ? Icon(
-                      _reproduciendo
-                          ? Icons.equalizer_rounded
-                          : Icons.pause_circle_outline_rounded,
-                      color: kCyan,
-                      size: sw * 0.045,
-                    )
-                  : Text(
-                      '${idx + 1}',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        color: kTextoTerciario,
-                        fontSize: sw * 0.03,
-                        fontWeight: FontWeight.w500,
+    // [FLUID-4] En vez de reconstruir CADA fila en cada tick del timer
+    // (150ms), usamos un ValueListenableBuilder pero con una clave de
+    // comparación liviana: si esta fila no es la actual Y tampoco lo
+    // era antes, Flutter ve el mismo widget (misma identidad/props) y
+    // se salta el repaint gracias al RepaintBoundary del ListView.
+    // El costo real de "evaluar si soy la fila activa" es una comparación
+    // de int, ínfimo comparado con reconstruir 500 widgets 6 veces/seg.
+    return RepaintBoundary(
+      child: ValueListenableBuilder<PlaybackState>(
+        valueListenable: _playbackController.playback,
+        builder: (_, st, __) {
+          final esActual = st.idActual == c.id;
+          final reproduciendo = st.reproduciendo;
+
+          return InkWell(
+            onTap: () => _playbackController.reproducirCancion(c),
+            splashColor: kCyan.withOpacity(0.08),
+            highlightColor: Colors.transparent,
+            child: Container(
+              color: esActual ? kCyan.withOpacity(0.06) : Colors.transparent,
+              padding: EdgeInsets.symmetric(
+                horizontal: sw * 0.04,
+                vertical: sw * 0.025,
+              ),
+              child: Row(
+                children: [
+                  // Número de pista / indicador
+                  SizedBox(
+                    width: sw * 0.07,
+                    child: esActual
+                        ? Icon(
+                            reproduciendo
+                                ? Icons.equalizer_rounded
+                                : Icons.pause_circle_outline_rounded,
+                            color: kCyan,
+                            size: sw * 0.045,
+                          )
+                        : Text(
+                            '${idx + 1}',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: kTextoTerciario,
+                              fontSize: sw * 0.03,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                  ),
+                  SizedBox(width: sw * 0.03),
+
+                  // Carátula
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(artSize * 0.18),
+                    child: QueryArtworkWidget(
+                      id: c.id,
+                      type: ArtworkType.AUDIO,
+                      artworkHeight: artSize,
+                      artworkWidth: artSize,
+                      artworkBorder: BorderRadius.circular(artSize * 0.18),
+                      artworkQuality: FilterQuality.medium,
+                      keepOldArtwork: true,
+                      nullArtworkWidget: Container(
+                        width: artSize,
+                        height: artSize,
+                        color: kSurface2,
+                        child: Icon(
+                          Icons.music_note,
+                          color: kCyanDim,
+                          size: artSize * 0.45,
+                        ),
                       ),
                     ),
-            ),
-            SizedBox(width: sw * 0.03),
-
-            // Carátula
-            ClipRRect(
-              borderRadius: BorderRadius.circular(artSize * 0.18),
-              child: QueryArtworkWidget(
-                id: c.id,
-                type: ArtworkType.AUDIO,
-                artworkHeight: artSize,
-                artworkWidth: artSize,
-                artworkBorder: BorderRadius.circular(artSize * 0.18),
-                artworkQuality: FilterQuality.medium,
-                keepOldArtwork: true,
-                nullArtworkWidget: Container(
-                  width: artSize,
-                  height: artSize,
-                  color: kSurface2,
-                  child: Icon(
-                    Icons.music_note,
-                    color: kCyanDim,
-                    size: artSize * 0.45,
                   ),
-                ),
-              ),
-            ),
-            SizedBox(width: sw * 0.035),
+                  SizedBox(width: sw * 0.035),
 
-            // Título + Artista
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    c.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: esActual ? kCyan : kTextoPrimario,
-                      fontWeight: FontWeight.w600,
-                      fontSize: sw * 0.036,
+                  // Título + Artista
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          c.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: esActual ? kCyan : kTextoPrimario,
+                            fontWeight: FontWeight.w600,
+                            fontSize: sw * 0.036,
+                          ),
+                        ),
+                        SizedBox(height: sw * 0.005),
+                        Text(
+                          c.artist ?? 'Desconocido',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: kTextoSecundario,
+                            fontSize: sw * 0.028,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
-                  SizedBox(height: sw * 0.005),
+                  SizedBox(width: sw * 0.02),
+
+                  // Duración
                   Text(
-                    c.artist ?? 'Desconocido',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+                    durStr,
                     style: TextStyle(
                       color: kTextoSecundario,
-                      fontSize: sw * 0.028,
+                      fontSize: sw * 0.03,
+                    ),
+                  ),
+                  SizedBox(width: sw * 0.01),
+
+                  // Menú contextual
+                  GestureDetector(
+                    onTap: () => _mostrarMenuCancion(c),
+                    child: Icon(
+                      Icons.more_vert_rounded,
+                      color: kTextoTerciario,
+                      size: sw * 0.05,
                     ),
                   ),
                 ],
               ),
             ),
-            SizedBox(width: sw * 0.02),
-
-            // Duración
-            Text(
-              durStr,
-              style: TextStyle(color: kTextoSecundario, fontSize: sw * 0.03),
-            ),
-            SizedBox(width: sw * 0.01),
-
-            // Menú contextual
-            GestureDetector(
-              onTap: () => _mostrarMenuCancion(c),
-              child: Icon(
-                Icons.more_vert_rounded,
-                color: kTextoTerciario,
-                size: sw * 0.05,
-              ),
-            ),
-          ],
-        ),
+          );
+        },
       ),
     );
   }
@@ -671,7 +485,7 @@ class _HomeScreenState extends State<HomeScreen>
               ),
               onTap: () {
                 Navigator.pop(context);
-                _reproducirCancion(c);
+                _playbackController.reproducirCancion(c);
               },
             ),
             ListTile(
@@ -741,7 +555,7 @@ class _HomeScreenState extends State<HomeScreen>
                   builder: (_) => FolderSongsScreen(
                     rutaCarpeta: ruta,
                     nombreCarpeta: nombre,
-                    reproducirCallback: _reproducirCancion,
+                    reproducirCallback: _playbackController.reproducirCancion,
                   ),
                 ),
               ),
@@ -807,13 +621,14 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   // ════════════════════════════════════════════════════════════════
-  // MINI REPRODUCTOR
+  // MINI REPRODUCTOR — recibe PlaybackState ya resuelto, no lee
+  // variables sueltas (eliminadas en la refactorización de rendimiento)
   // ════════════════════════════════════════════════════════════════
-  Widget _buildMiniPlayer(MediaQueryData mq) {
+  Widget _buildMiniPlayer(MediaQueryData mq, PlaybackState st) {
     final sw = mq.size.width;
     final h = (sw * 0.195).clamp(70.0, 88.0);
-    final maxD = _duracionTotalMs.toDouble();
-    final posD = _posicionActualMs.clamp(0, _duracionTotalMs).toDouble();
+    final maxD = st.duracionMs.toDouble();
+    final posD = st.posicionMs.clamp(0, st.duracionMs).toDouble();
 
     return GestureDetector(
       onTap: _abrirPlayerModal,
@@ -853,8 +668,8 @@ class _HomeScreenState extends State<HomeScreen>
                     ClipRRect(
                       borderRadius: BorderRadius.circular(10),
                       child: QueryArtworkWidget(
-                        key: ValueKey(_idActual),
-                        id: _idActual,
+                        key: ValueKey(st.idActual),
+                        id: st.idActual,
                         type: ArtworkType.AUDIO,
                         artworkHeight: h * 0.62,
                         artworkWidth: h * 0.62,
@@ -884,7 +699,7 @@ class _HomeScreenState extends State<HomeScreen>
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
                           Text(
-                            _tituloActual,
+                            st.titulo,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
@@ -895,7 +710,7 @@ class _HomeScreenState extends State<HomeScreen>
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            _artistaActual,
+                            st.artista,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
@@ -908,7 +723,7 @@ class _HomeScreenState extends State<HomeScreen>
                     ),
                     // Play/Pause
                     GestureDetector(
-                      onTap: _togglePlayPause,
+                      onTap: _playbackController.togglePlayPause,
                       child: Container(
                         width: h * 0.52,
                         height: h * 0.52,
@@ -917,7 +732,7 @@ class _HomeScreenState extends State<HomeScreen>
                           borderRadius: BorderRadius.circular(12),
                         ),
                         child: Icon(
-                          _reproduciendo
+                          st.reproduciendo
                               ? Icons.pause_rounded
                               : Icons.play_arrow_rounded,
                           color: Colors.black,
@@ -928,7 +743,8 @@ class _HomeScreenState extends State<HomeScreen>
                   ],
                 ),
               ),
-              // Barra de progreso (parte inferior)
+              // Barra de progreso (parte inferior) — Slider M3 estándar,
+              // delgado y sin thumb visible, sin onda
               Positioned(
                 bottom: 0,
                 left: 0,
@@ -947,10 +763,10 @@ class _HomeScreenState extends State<HomeScreen>
                   child: Slider(
                     min: 0,
                     max: maxD,
-                    value: posD,
-                    onChanged: (v) =>
-                        setState(() => _posicionActualMs = v.toInt()),
-                    onChangeEnd: (v) => _bridge.seekMs(v.toInt()),
+                    value: posD.clamp(0, maxD),
+                    onChanged: (v) => _playbackController
+                        .actualizarPosicionOptimista(v.toInt()),
+                    onChangeEnd: (v) => _playbackController.seekMs(v.toInt()),
                   ),
                 ),
               ),
@@ -962,49 +778,32 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   // ── Modal player ──────────────────────────────────────────────
+  // [QUEUE-FIX] Ahora pasamos los ValueNotifiers directamente, no
+  // valores estáticos capturados. Esto resuelve el bug de "la cola
+  // no funciona bien": antes PlayerScreen recibía una List<SongModel>
+  // congelada en el momento de abrir el modal y un StatefulBuilder
+  // local (setM) que no tenía ninguna relación con el estado real de
+  // reproducción. Ahora PlayerScreen escucha los mismos notifiers
+  // que HomeScreen, así que reordenar/eliminar/saltar en la cola
+  // afecta inmediatamente la reproducción real, sin importar si el
+  // modal se cierra y se reabre.
   void _abrirPlayerModal() {
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setM) => PlayerScreen(
-          idCancion: _idActual,
-          titulo: _tituloActual,
-          artista: _artistaActual,
-          duracionTotalMs: _duracionTotalMs,
-          estaReproduciendo: _reproduciendo,
-          estaPausado: _pausado,
-          infoDAC: _estadoDAC,
-          dacDetalle: _buildDacInfo(),
-          cola: _cola,
-          idActualEnCola: _idActual,
-          onSeek: (ms) {
-            _bridge.seekMs(ms);
-            setM(() {});
-          },
-          onPlayPause: () {
-            _togglePlayPause();
-            setM(() {});
-            setState(() {});
-          },
-          onAnterior: () {
-            _anterior();
-            setM(() {});
-            setState(() {});
-          },
-          onSiguiente: () {
-            _siguiente();
-            setM(() {});
-            setState(() {});
-          },
-          onReproducirDeCola: (c) {
-            _reproducirCancion(c);
-            setM(() {});
-            setState(() {});
-          },
-          onCerrar: () => Navigator.pop(ctx),
-        ),
+      builder: (ctx) => PlayerScreen(
+        playback: _playbackController.playback,
+        // [ARCH-3] La cola ahora viene de QueueController
+        colaNotifier: _queueController.colaNotifier,
+        bridge: HiFiBridge.instance,
+        onPlayPause: _playbackController.togglePlayPause,
+        onAnterior: _playbackController.anterior,
+        onSiguiente: _playbackController.siguiente,
+        onReproducirDeCola: _playbackController.reproducirCancion,
+        onReordenarCola: _queueController.reordenarCola,
+        onEliminarDeCola: _queueController.eliminarDeCola,
+        onCerrar: () => Navigator.pop(ctx),
       ),
     );
   }

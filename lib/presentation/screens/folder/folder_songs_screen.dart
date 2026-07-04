@@ -1,7 +1,8 @@
 // folder_songs_screen.dart v4.0 — AMOLED
+// Ubicación: lib/presentation/screens/folder/folder_songs_screen.dart
 import 'package:flutter/material.dart';
 import 'package:on_audio_query/on_audio_query.dart';
-import 'app_theme.dart';
+import '../../../core/theme/app_theme.dart';
 
 class FolderSongsScreen extends StatefulWidget {
   final String rutaCarpeta;

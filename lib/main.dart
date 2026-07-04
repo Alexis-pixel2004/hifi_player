@@ -1,8 +1,9 @@
-// main.dart v4.0 — AMOLED dark + orientación vertical fija
+// main.dart v5.0 — AMOLED dark + orientación vertical fija
+// Ubicación: lib/main.dart (punto de entrada, no se mueve)
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'app_theme.dart';
-import 'home_screen.dart';
+import 'core/theme/app_theme.dart';
+import 'presentation/screens/home/home_screen.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -10,8 +11,8 @@ void main() {
     const SystemUiOverlayStyle(
       statusBarColor: Colors.transparent,
       statusBarIconBrightness: Brightness.light,
-      navigationBarColor: Colors.black,
-      navigationBarIconBrightness: Brightness.light,
+      systemNavigationBarColor: Colors.black,
+      systemNavigationBarIconBrightness: Brightness.light,
     ),
   );
   SystemChrome.setPreferredOrientations([
